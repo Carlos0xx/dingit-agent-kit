@@ -65,6 +65,34 @@ export async function connect(client: PublicClient, o: ChainOptions = {}): Promi
   return { client, chain: resolveChain(await client.getChainId(), o) };
 }
 
+/** The contract errors a person or an agent is likely to hit, in plain words; matched by name or by selector in the node's message */
+const REVERTS: { name: string; words: string }[] = [
+  {
+    name: "SaltTaken",
+    words:
+      "A coin with this name, ticker and salt was already launched. Change the name or ticker, or pass a different salt.",
+  },
+  { name: "QuoteNotEnabled", words: "This pair token is not enabled on DingIt." },
+  {
+    name: "BadParams",
+    words: "The launch parameters were refused: check the name (1 to 32 bytes), the ticker and the taxes.",
+  },
+  {
+    name: "Paused",
+    words: "DingIt is paused right now (a guardian pause ends on its own within 72 hours). Try again later.",
+  },
+];
+
+/** Turns a node's revert text into plain words when it names a known contract error; otherwise the text as it came */
+export function plainRevert(text: string): string {
+  const low = text.toLowerCase();
+  for (const r of REVERTS) {
+    const selector = toFunctionSelector(`function ${r.name}()`).slice(2).toLowerCase();
+    if (low.includes(r.name.toLowerCase()) || low.includes(selector)) return r.words;
+  }
+  return text;
+}
+
 async function simulate(
   ctx: Ctx,
   from: Address | undefined,
@@ -82,7 +110,10 @@ async function simulate(
     });
     return { ok: true, gas };
   } catch (e) {
-    return { ok: false, error: (e as { shortMessage?: string }).shortMessage ?? (e as Error).message };
+    const text = [(e as { shortMessage?: string }).shortMessage, (e as Error).message]
+      .filter(Boolean)
+      .join(" ");
+    return { ok: false, error: plainRevert(text) };
   }
 }
 
@@ -102,6 +133,8 @@ export interface LaunchInput {
   /** creator tax in basis points on buys and sells (0 to 1000) */
   buyTaxBps?: number;
   sellTaxBps?: number;
+  /** a 32-byte hex salt; change it to launch a second coin with the same name and ticker (the factory refuses a repeat with SaltTaken) */
+  salt?: Hex;
   /** the wallet that will sign; used for the simulation */
   from?: Address;
 }
@@ -118,6 +151,10 @@ export async function prepareLaunch(ctx: Ctx, i: LaunchInput): Promise<Prepared>
     throw new KitError("bad-name", "The name is 1 to 32 bytes.");
   if (!/^[A-Za-z0-9]{1,10}$/.test(i.symbol))
     throw new KitError("bad-symbol", "The ticker is 1 to 10 letters or digits.");
+  // tickers are upper case on DingIt: a lowercase one is turned into upper case, and the summary says so
+  const symbol = i.symbol.toUpperCase();
+  if (i.salt !== undefined && !/^0x[0-9a-fA-F]{64}$/.test(i.salt))
+    throw new KitError("bad-salt", "salt is 32 bytes of hex (0x plus 64 hex characters).");
   const summary = (i.description ?? "").slice(0, 140);
   const send = bnb(i.firstBuy ?? "0");
   const tax = (n: number | undefined): number => {
@@ -130,7 +167,7 @@ export async function prepareLaunch(ctx: Ctx, i: LaunchInput): Promise<Prepared>
   const metaHash = metaHashOf(meta);
   const params = {
     name,
-    symbol: i.symbol,
+    symbol,
     category: 0,
     mode: 3, // the creator path (apps/web CREATOR_PATH_MODE)
     quote: chain.wbnb,
@@ -146,7 +183,7 @@ export async function prepareLaunch(ctx: Ctx, i: LaunchInput): Promise<Prepared>
     terms: { buyTaxBps: tax(i.buyTaxBps), sellTaxBps: tax(i.sellTaxBps), toHolders: false },
     lockSeconds: 0,
     firstBuyQuote: 0n, // the BNB pair buys with the transaction's value
-    salt: zeroHash,
+    salt: i.salt ?? zeroHash,
     symbolProofs: [] as readonly never[],
     graduationAmount: 0n,
   };
@@ -159,10 +196,10 @@ export async function prepareLaunch(ctx: Ctx, i: LaunchInput): Promise<Prepared>
   return {
     chainId: chain.id,
     steps: [step],
-    summary: `Launch one creator coin on ${chain.name}${send > 0n ? ` with a first buy of ${formatEther(send)} BNB` : ""}. The metadata hash is ${metaHash}; uploading the metadata and image is optional and only improves how the coin looks.`,
+    summary: `Launch one creator coin on ${chain.name}${send > 0n ? ` with a first buy of ${formatEther(send)} BNB` : ""}. The metadata hash is ${metaHash}; uploading the metadata and image is optional and only improves how the coin looks.${symbol !== i.symbol ? " The ticker was turned into upper case." : ""}`,
     spend: send,
     simulation: await simulate(ctx, i.from, step),
-    untrusted: { name, symbol: i.symbol, note: UNTRUSTED },
+    untrusted: { name, symbol, note: UNTRUSTED },
     notices: NOTICES,
   };
 }
@@ -190,13 +227,17 @@ export async function nativeBuyFn(ctx: Ctx, curve: Address): Promise<"buyWithEth
 async function coinOf(ctx: Ctx, token: Address) {
   if (!isAddress(token)) throw new KitError("bad-token", "token must be the coin's token address.");
   const { client } = ctx;
-  const curve = (await client.readContract({
-    address: token,
-    abi: tokenAbi,
-    functionName: "curve",
-  })) as Address;
-  if (curve === zeroAddress)
-    throw new KitError("not-a-coin", "That address is not a DingIt coin (no curve).");
+  const notCoin = new KitError(
+    "not-a-coin",
+    "That address is not a DingIt coin on this chain: it has no curve to trade on. Check the token address and the network (--rpc).",
+  );
+  let curve: Address;
+  try {
+    curve = (await client.readContract({ address: token, abi: tokenAbi, functionName: "curve" })) as Address;
+  } catch {
+    throw notCoin; // an empty address, a wallet or some other contract: the call has no answer
+  }
+  if (curve === zeroAddress) throw notCoin;
   const quoteAsset = (await client.readContract({
     address: curve,
     abi: curveAbi,
@@ -270,6 +311,20 @@ export async function prepareSell(ctx: Ctx, i: SellInput): Promise<Prepared> {
     throw new KitError("bad-amount", "tokens is a plain decimal amount of the coin.");
   const amount = parseUnitsExact(i.tokens) ?? 0n;
   if (amount === 0n) throw new KitError("bad-amount", "Amount must be above zero.");
+  // a sell the wallet cannot cover is refused here, before anything is signed
+  if (i.from) {
+    const held = (await ctx.client.readContract({
+      address: i.token,
+      abi: tokenAbi,
+      functionName: "balanceOf",
+      args: [i.from],
+    })) as bigint;
+    if (held < amount)
+      throw new KitError(
+        "insufficient-balance",
+        `This wallet holds ${formatUnits(held, 18)} of this coin, less than the ${formatUnits(amount, 18)} you want to sell.`,
+      );
+  }
   const [quoteOut, fee, tax] = (await ctx.client.readContract({
     address: c.curve,
     abi: curveAbi,

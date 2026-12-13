@@ -57,6 +57,8 @@ const p = await prepareBuy(ctx, { token: "0x...", amount: "0.05", from: "0xYourW
 tax. The metadata hash goes on chain; **uploading the metadata and image to DingIt is optional** and only improves how the coin looks (without it the
 site shows the ticker's initial). A launch never depends on DingIt's upload being up.
 
+A ticker in lower case is turned into upper case. A repeat launch of the same name and ticker is refused by the factory (`SaltTaken`); give the second coin a different `salt` (32 bytes of hex). A sell is checked against the wallet's balance before anything is signed.
+
 v1 covers BNB-paired coins. Token-paired coins, Fair Start, cause and tribute launches are read from the contracts' ABI directly for now.
 The early-buy fee applies to everyone, agents included; there is no exemption.
 

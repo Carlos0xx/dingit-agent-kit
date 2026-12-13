@@ -17,7 +17,14 @@ export interface Fake {
 
 export function fakeChain(
   chainId: number,
-  o: { allowance?: bigint; quoteAsset?: Address; gasFails?: boolean; native?: "eth" | "bnb" | "none" } = {},
+  o: {
+    allowance?: bigint;
+    quoteAsset?: Address;
+    gasFails?: boolean;
+    native?: "eth" | "bnb" | "none";
+    notCoin?: boolean;
+    gasError?: string;
+  } = {},
 ): Fake {
   const calls: string[] = [];
   const state = { gasFails: o.gasFails ?? false };
@@ -45,11 +52,12 @@ export function fakeChain(
             : `0x6080604052${native === "eth" ? "63" + "7649b957" : "63" + "e34c6ed4"}14610000`;
         }
         if (method === "eth_estimateGas") {
-          if (state.gasFails) throw new Error("execution reverted: FakeRevert");
+          if (state.gasFails) throw new Error(o.gasError ?? "execution reverted: FakeRevert");
           return "0x5208";
         }
         if (method === "eth_call") {
           const { to, data } = p[0] as { to: Address; data: `0x${string}` };
+          if (o.notCoin) throw new Error("execution reverted"); // no contract there
           if (to.toLowerCase() === TOKEN.toLowerCase())
             return answer(tokenAbi as Abi, data, {
               curve: () => CURVE,
@@ -57,7 +65,7 @@ export function fakeChain(
               symbol: () => "TST",
               decimals: () => 18,
               allowance: () => o.allowance ?? 0n,
-              balanceOf: () => 10n ** 21n,
+              balanceOf: () => 1000n * 10n ** 18n,
             });
           if (to.toLowerCase() === CURVE.toLowerCase())
             return answer(curveAbi as Abi, data, {

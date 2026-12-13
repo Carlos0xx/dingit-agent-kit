@@ -5,7 +5,7 @@ import { decodeFunctionData, toFunctionSelector } from "viem";
 import { curveAbi, factoryAbi, tokenAbi } from "../src/abi.ts";
 import { CHAINS, KitError } from "../src/chains.ts";
 import { metaHashOf, metaOf } from "../src/meta.ts";
-import { connect, prepareBuy, prepareLaunch, prepareSell } from "../src/prepare.ts";
+import { connect, plainRevert, prepareBuy, prepareLaunch, prepareSell } from "../src/prepare.ts";
 import { CURVE, ME, TOKEN, WBNB, fakeChain } from "./helpers.ts";
 
 test("prepare_launch builds the factory call a creator-coin launch needs, with the meta hash, and simulates it", async () => {
@@ -145,4 +145,68 @@ test("the package tsconfig is standalone (the public repo has no monorepo to ext
     extends?: string;
   };
   a.equal(ts.extends, undefined);
+});
+
+test("QA P3s: a non-coin address, a repeat launch, a lowercase ticker and an oversized sell each answer in plain words", async () => {
+  // a wallet or an empty address: the curve() call has no answer
+  const dead = await connect(fakeChain(97, { notCoin: true }).client);
+  await a.rejects(
+    prepareBuy(dead, { token: TOKEN, amount: "0.1" }),
+    (e: unknown) => e instanceof KitError && e.code === "not-a-coin" && /not a DingIt coin/.test(e.message),
+  );
+  // the factory's SaltTaken, by name or by selector, reads as a sentence with the way out
+  a.match(plainRevert("execution reverted: SaltTaken()"), /already launched.*different salt/);
+  a.match(
+    plainRevert(`reverted with the following signature: ${toFunctionSelector("function SaltTaken()")}`),
+    /already launched/,
+  );
+  a.equal(plainRevert("something else"), "something else");
+  const f = fakeChain(97, { gasFails: true, gasError: "execution reverted: SaltTaken()" });
+  const dup = await prepareLaunch(await connect(f.client), { name: "Dup", symbol: "DUP", from: ME });
+  a.equal(dup.simulation.ok, false);
+  a.match(dup.simulation.error ?? "", /already launched/);
+  // a salt makes the second coin a different launch
+  const salt = `0x${"ab".repeat(32)}` as const;
+  const again = await prepareLaunch(await connect(fakeChain(97).client), {
+    name: "Dup",
+    symbol: "DUP",
+    salt,
+  });
+  const args = (
+    decodeFunctionData({ abi: factoryAbi, data: again.steps[0]!.data }).args as readonly [
+      Record<string, unknown>,
+    ]
+  )[0];
+  a.equal(args.salt, salt);
+  await a.rejects(
+    prepareLaunch(await connect(fakeChain(97).client), { name: "x", symbol: "OK", salt: "0x12" as never }),
+    /salt is 32 bytes/,
+  );
+  // a lowercase ticker becomes upper case, and the summary says so
+  const lower = await prepareLaunch(await connect(fakeChain(97).client), { name: "Low", symbol: "low" });
+  const largs = (
+    decodeFunctionData({ abi: factoryAbi, data: lower.steps[0]!.data }).args as readonly [
+      Record<string, unknown>,
+    ]
+  )[0];
+  a.equal(largs.symbol, "LOW");
+  a.match(lower.summary, /turned into upper case/);
+  a.equal(
+    (await prepareLaunch(await connect(fakeChain(97).client), { name: "Up", symbol: "UP" })).summary.includes(
+      "upper case",
+    ),
+    false,
+  );
+  // sell checks the balance first (the fake wallet holds 1000 coins)
+  await a.rejects(
+    prepareSell(await connect(fakeChain(97).client), { token: TOKEN, tokens: "1000.5", from: ME }),
+    (e: unknown) =>
+      e instanceof KitError && e.code === "insufficient-balance" && /holds 1000/.test(e.message),
+  );
+  const fits = await prepareSell(await connect(fakeChain(97).client), {
+    token: TOKEN,
+    tokens: "1000",
+    from: ME,
+  });
+  a.ok(fits.steps.length >= 1);
 });

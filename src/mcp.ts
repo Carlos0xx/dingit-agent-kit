@@ -27,6 +27,11 @@ export const TOOLS = [
         firstBuy: { type: "string", description: "BNB the creator buys at launch, a decimal such as 0.05" },
         buyTaxBps: { type: "integer", minimum: 0, maximum: 1000 },
         sellTaxBps: { type: "integer", minimum: 0, maximum: 1000 },
+        salt: {
+          type: "string",
+          pattern: "^0x[0-9a-fA-F]{64}$",
+          description: "change it to launch a second coin with the same name and ticker",
+        },
         from: addr,
       },
     },
@@ -100,7 +105,7 @@ export async function handle(o: ServerOptions, msg: Rpc): Promise<unknown | null
       return reply({
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "dingit-agent-kit", version: "0.1.0" },
+        serverInfo: { name: "dingit-agent-kit", version: "0.1.1" },
         instructions: SAFETY,
       });
     case "ping":
