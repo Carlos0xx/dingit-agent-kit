@@ -327,6 +327,25 @@ export const curveAbi = [
     ],
     stateMutability: "view",
   },
+  {
+    type: "function",
+    name: "buyWithEth",
+    inputs: [
+      {
+        name: "minTokensOut",
+        type: "uint256",
+        internalType: "uint256",
+      },
+    ],
+    outputs: [
+      {
+        name: "tokensOut",
+        type: "uint256",
+        internalType: "uint256",
+      },
+    ],
+    stateMutability: "payable",
+  },
 ] as const;
 
 export const tokenAbi = [

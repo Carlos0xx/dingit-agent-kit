@@ -13,6 +13,8 @@ export interface ChainConfig {
   factory?: Address;
   /** the wrapped native token, the quote of a BNB pair */
   wbnb?: Address;
+  /** the deployment answers the ETH names of the native-coin methods (buyWithEth): 97 does. Unset: the kit reads it from the curve's code. */
+  ethNames?: boolean;
 }
 
 export const CHAINS: Record<number, ChainConfig> = {
@@ -24,6 +26,7 @@ export const CHAINS: Record<number, ChainConfig> = {
     mainnet: false,
     factory: "0x5A4EC66812c4F70C8c3126CC6259360123011D95",
     wbnb: "0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd",
+    ethNames: true,
   },
   56: {
     id: 56,

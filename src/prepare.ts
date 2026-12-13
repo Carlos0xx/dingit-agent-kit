@@ -7,6 +7,7 @@ import {
   formatEther,
   formatUnits,
   isAddress,
+  toFunctionSelector,
   zeroAddress,
   zeroHash,
 } from "viem";
@@ -166,6 +167,26 @@ export async function prepareLaunch(ctx: Ctx, i: LaunchInput): Promise<Prepared>
   };
 }
 
+/**
+ * The native-coin buy is buyWithEth on a deployment built from the renamed code (the 97 stack) and buyWithBnb on an older one. The deployed curve is the
+ * truth: the name whose selector is in its code wins; the chain's own flag is the fallback.
+ */
+export async function nativeBuyFn(ctx: Ctx, curve: Address): Promise<"buyWithEth" | "buyWithBnb"> {
+  const sel = (name: "buyWithEth" | "buyWithBnb"): string =>
+    toFunctionSelector(curveAbi.find((e) => e.name === name) as never)
+      .slice(2)
+      .toLowerCase();
+  try {
+    const code = ((await ctx.client.getCode({ address: curve })) ?? "0x").toLowerCase();
+    const eth = code.includes(sel("buyWithEth"));
+    const bnb = code.includes(sel("buyWithBnb"));
+    if (eth !== bnb) return eth ? "buyWithEth" : "buyWithBnb";
+  } catch {
+    // no code to read (a bare RPC): use the chain's flag
+  }
+  return ctx.chain.ethNames ? "buyWithEth" : "buyWithBnb";
+}
+
 async function coinOf(ctx: Ctx, token: Address) {
   if (!isAddress(token)) throw new KitError("bad-token", "token must be the coin's token address.");
   const { client } = ctx;
@@ -220,7 +241,7 @@ export async function prepareBuy(ctx: Ctx, i: BuyInput): Promise<Prepared> {
   const step: Step = {
     label: "Buy with BNB",
     to: c.curve,
-    data: encodeFunctionData({ abi: curveAbi, functionName: "buyWithBnb", args: [min] }),
+    data: encodeFunctionData({ abi: curveAbi, functionName: await nativeBuyFn(ctx, c.curve), args: [min] }),
     value: wei,
   };
   return {

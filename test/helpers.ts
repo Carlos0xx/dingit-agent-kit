@@ -17,7 +17,7 @@ export interface Fake {
 
 export function fakeChain(
   chainId: number,
-  o: { allowance?: bigint; quoteAsset?: Address; gasFails?: boolean } = {},
+  o: { allowance?: bigint; quoteAsset?: Address; gasFails?: boolean; native?: "eth" | "bnb" | "none" } = {},
 ): Fake {
   const calls: string[] = [];
   const state = { gasFails: o.gasFails ?? false };
@@ -37,6 +37,13 @@ export function fakeChain(
       async request({ method, params }) {
         const p = params as { to?: Address; data: `0x${string}` }[];
         if (method === "eth_chainId") return `0x${chainId.toString(16)}`;
+        if (method === "eth_getCode") {
+          // the deployed curve's dispatch table holds the selector of its native-coin buy: buyWithEth (97) or buyWithBnb (an older stack)
+          const native = o.native ?? "eth";
+          return native === "none"
+            ? "0x"
+            : `0x6080604052${native === "eth" ? "63" + "7649b957" : "63" + "e34c6ed4"}14610000`;
+        }
         if (method === "eth_estimateGas") {
           if (state.gasFails) throw new Error("execution reverted: FakeRevert");
           return "0x5208";
