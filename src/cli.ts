@@ -2,19 +2,21 @@
 // dingit: launch, buy and sell from the command line, and run the local MCP server. Testnet or a fork by default; mainnet only with --mainnet.
 // The key is read from DINGIT_PRIVATE_KEY (never a flag: a flag lands in shell history and process lists) and is never printed or stored.
 import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { createPublicClient, createWalletClient, http } from "viem";
 import type { Address, Hex, PublicClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { KitError } from "./chains.ts";
 import { serve, toJson } from "./mcp.ts";
-import { connect, createdToken, prepareBuy, prepareLaunch, prepareSell } from "./prepare.ts";
+import { connect, createdToken, plainRevert, prepareBuy, prepareLaunch, prepareSell } from "./prepare.ts";
 import type { Prepared } from "./prepare.ts";
 import { bnb, capsFromEnv, checkSpend, recordSpend } from "./spend.ts";
 import type { Caps } from "./spend.ts";
 
 const USAGE = `dingit: launch, buy and sell DingIt coins from a terminal or an agent
 
-  dingit launch --file coins.json      launch each coin in the file ([{ "name", "symbol", "description"?, "firstBuy"? }, ...])
+  dingit launch --file coins.json      launch each coin in the file ([{ "name", "symbol", "description"?, "image"?, "firstBuy"? }, ...]; the image and
+                                       description are uploaded to DingIt first (an image path or https address)
   dingit buy  --token 0x.. --amount 0.05      buy with BNB
   dingit sell --token 0x.. --tokens 1000      sell a coin
   dingit mcp                           run the local MCP server on stdio (prepare_launch, prepare_buy, prepare_sell; unsigned transactions only)
@@ -26,6 +28,8 @@ options
   --max-spend BNB      cap per transaction     --max-spend-day BNB   cap per day
   --slippage BPS       buy/sell slippage in basis points (default 100)
   --factory 0x..       the factory of your fork, when the chain's deployment is not built in
+  --api URL            DingIt's api for the image and description upload (or DINGIT_API_URL); built in for testnet
+  --no-upload          launch without uploading the image and description (the coin then shows only a name and a ticker)
 
 the key: set DINGIT_PRIVATE_KEY in the environment. Never pass a key as an argument. Without a key, or with --dry-run, nothing is sent.
 DingIt does not vet or endorse any coin. Meme coins are volatile and most lose value; an agent can lose money quickly.`;
@@ -44,8 +48,9 @@ const VALUE_FLAGS = new Set([
   "max-spend-day",
   "slippage",
   "factory",
+  "api",
 ]);
-const BOOL_FLAGS = new Set(["dry-run", "mainnet", "help"]);
+const BOOL_FLAGS = new Set(["dry-run", "mainnet", "no-upload", "help"]);
 
 export function parseArgs(argv: string[]): Args {
   const [cmd = "help", ...rest] = argv;
@@ -117,7 +122,11 @@ export async function main(
     return 0;
   }
   const rpc = str(flags, "rpc") ?? process.env.DINGIT_RPC_URL ?? "https://bsc-testnet-rpc.publicnode.com";
-  const opts = { mainnet: flags.mainnet === true, factory: str(flags, "factory") as Address | undefined };
+  const opts = {
+    mainnet: flags.mainnet === true,
+    factory: str(flags, "factory") as Address | undefined,
+    api: str(flags, "api") ?? process.env.DINGIT_API_URL,
+  };
   if (cmd === "mcp") {
     await serve(rpc, opts);
     return 0;
@@ -138,8 +147,19 @@ export async function main(
     const list = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>[];
     if (!Array.isArray(list) || list.length === 0)
       throw new KitError("bad-file", "The file is a non-empty JSON array of coins.");
-    for (const c of list)
-      jobs.push(await prepareLaunch(ctx, { ...(c as Record<string, unknown>), from } as never));
+    for (const c of list) {
+      // a relative image path is read from the folder of the coins file; nothing is uploaded on a dry run
+      const image =
+        typeof c.image === "string" && c.image !== "" && !/^[a-z][a-z0-9+.-]*:\/\//i.test(c.image)
+          ? resolve(dirname(file), c.image)
+          : c.image;
+      jobs.push(
+        await prepareLaunch(ctx, { ...c, image, from } as never, {
+          upload: !dry && flags["no-upload"] !== true,
+          allowFile: true,
+        }),
+      );
+    }
   } else if (cmd === "buy") {
     jobs.push(
       await prepareBuy(ctx, {
@@ -164,6 +184,7 @@ export async function main(
   print(
     `chain ${String(ctx.chain.id)} (${ctx.chain.name}); ${String(jobs.length)} job(s); native spend ${(Number(total) / 1e18).toString()} BNB`,
   );
+  for (const j of jobs) for (const w of j.warnings ?? []) print(`warning: ${w}`);
   for (const j of jobs) print(JSON.stringify(toJson(j), null, 2));
   if (jobs.some((j) => !j.simulation.ok)) {
     print("A simulation failed; nothing is sent.");
@@ -190,7 +211,14 @@ if (import.meta.url === `file://${process.argv[1] ?? ""}`) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (e: unknown) => {
-      process.stderr.write(`${e instanceof KitError ? `${e.code}: ${e.message}` : (e as Error).message}\n`);
+      // a viem error carries calldata and library lines: it goes out as the plain sentence for it
+      const text =
+        e instanceof KitError
+          ? `${e.code}: ${e.message}`
+          : typeof (e as { shortMessage?: unknown }).shortMessage === "string"
+            ? plainRevert((e as Error).message)
+            : (e as Error).message;
+      process.stderr.write(`${text}\n`);
       process.exit(1);
     },
   );

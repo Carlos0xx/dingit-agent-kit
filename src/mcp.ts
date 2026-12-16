@@ -23,8 +23,28 @@ export const TOOLS = [
       properties: {
         name: { type: "string", maxLength: 32 },
         symbol: { type: "string", pattern: "^[A-Za-z0-9]{1,10}$" },
-        description: { type: "string", maxLength: 140 },
-        firstBuy: { type: "string", description: "BNB the creator buys at launch, a decimal such as 0.05" },
+        description: {
+          type: "string",
+          maxLength: 140,
+          description:
+            "one line: what the coin is. Recommended: a coin with no description and no image shows only a name and a ticker",
+        },
+        story: { type: "string", maxLength: 4000, description: "an optional longer text for the coin page" },
+        image: {
+          type: "string",
+          description:
+            "an https address of the cover (png, jpg, gif or webp, 2 MB at most). It is uploaded to DingIt together with the description",
+        },
+        pair: {
+          type: "string",
+          description:
+            "BNB (default), or a pair token by symbol (USDT, USD1, BTCB, ETH on mainnet) or address; it must be enabled in the factory",
+        },
+        firstBuy: {
+          type: "string",
+          description:
+            "what the creator buys at launch, a decimal in the pair's units (BNB, or the pair token); 0 for none",
+        },
         buyTaxBps: { type: "integer", minimum: 0, maximum: 1000 },
         sellTaxBps: { type: "integer", minimum: 0, maximum: 1000 },
         salt: {
@@ -105,7 +125,7 @@ export async function handle(o: ServerOptions, msg: Rpc): Promise<unknown | null
       return reply({
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "dingit-agent-kit", version: "0.1.1" },
+        serverInfo: { name: "dingit-agent-kit", version: "0.1.3" },
         instructions: SAFETY,
       });
     case "ping":

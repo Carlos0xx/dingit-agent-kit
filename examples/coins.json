@@ -3,6 +3,7 @@
     "name": "Rising Candle",
     "symbol": "CNDL",
     "description": "A coin that rises little by little.",
+    "image": "https://example.com/cover.png",
     "firstBuy": "0.01"
   },
   { "name": "Second Coin", "symbol": "TWO" }

@@ -168,6 +168,35 @@ export const factoryAbi = [
     ],
     stateMutability: "payable",
   },
+  {
+    type: "function",
+    name: "quoteConfig",
+    inputs: [
+      {
+        name: "",
+        type: "address",
+        internalType: "address",
+      },
+    ],
+    outputs: [
+      {
+        name: "enabled",
+        type: "bool",
+        internalType: "bool",
+      },
+      {
+        name: "graduationAmount",
+        type: "uint128",
+        internalType: "uint128",
+      },
+      {
+        name: "minPeriodAmount",
+        type: "uint128",
+        internalType: "uint128",
+      },
+    ],
+    stateMutability: "view",
+  },
 ] as const;
 
 export const curveAbi = [

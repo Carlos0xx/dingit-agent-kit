@@ -54,12 +54,18 @@ const p = await prepareBuy(ctx, { token: "0x...", amount: "0.05", from: "0xYourW
 ## What a launch is
 
 `prepare_launch` builds the factory's `createCampaign` for a creator coin paired with BNB: name, ticker, an optional first buy and optional creator
-tax. The metadata hash goes on chain; **uploading the metadata and image to DingIt is optional** and only improves how the coin looks (without it the
-site shows the ticker's initial). A launch never depends on DingIt's upload being up.
+tax. The metadata hash goes on chain. **The image and description are uploaded to DingIt first, by default**, and the hash of what was stored is the one
+the launch carries: give each coin an `image` (an https address; in the command line's coins file also a file path to a png, jpg, gif or webp of 2 MB at
+most) and a `description` (one line, 140 characters; `story` takes a longer text). A coin with neither still launches, but it shows only a name and a
+ticker, so the command line prints one warning line first: "This coin will show only a name and a ticker. Add `image` and `description` to give it a cover and a story."
+The upload is not needed for a coin to be valid, and a launch never waits on it when you pass `--no-upload`; `--dry-run` uploads nothing. The local MCP
+server only takes an https image address (it never reads a file path an assistant names). Testnet's api address is built in; elsewhere pass `--api URL` (or `DINGIT_API_URL`).
 
 A ticker in lower case is turned into upper case. A repeat launch of the same name and ticker is refused by the factory (`SaltTaken`); give the second coin a different `salt` (32 bytes of hex). A sell is checked against the wallet's balance before anything is signed.
 
-v1 covers BNB-paired coins. Token-paired coins, Fair Start, cause and tribute launches are read from the contracts' ABI directly for now.
+A launch can also name a **pair**: `"pair": "USDT"` (mainnet: USDT, USD1, BTCB, ETH by symbol, or any pair token's address). The kit checks on chain that the factory has the pair enabled and that the token reports its own symbol, approves the factory for the first buy when one is set, and launches with the first buy in the pair's units. On mainnet a first buy in a token pair is refused (the BNB spend caps cannot measure it); launch without one and buy afterwards.
+
+Fair Start, cause and tribute launches are not covered yet. v1 buys and sells BNB-paired coins. Buying and selling token-paired coins is read from the curve's ABI directly for now.
 The early-buy fee applies to everyone, agents included; there is no exemption.
 
 ## Develop

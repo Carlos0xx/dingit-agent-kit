@@ -1,6 +1,6 @@
 {
   "name": "@dingit/agent",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "description": "Launch, buy and sell DingIt coins from a terminal, a bot or an AI agent: a CLI, a TypeScript library and a local MCP server that returns unsigned transactions.",
   "license": "MIT",
   "type": "module",

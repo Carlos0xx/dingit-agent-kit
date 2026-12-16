@@ -16,6 +16,8 @@ import { createdEvent, curveAbi, factoryAbi, tokenAbi } from "./abi.ts";
 import { KitError, resolveChain } from "./chains.ts";
 import type { ChainConfig, ChainOptions } from "./chains.ts";
 import { metaHashOf, metaOf } from "./meta.ts";
+import { loadImage, uploadImage, uploadMeta } from "./upload.ts";
+import type { Fetch } from "./upload.ts";
 import { bnb } from "./spend.ts";
 
 export interface Step {
@@ -45,6 +47,8 @@ export interface Prepared {
   untrusted?: { name?: string; symbol?: string; note: string };
   /** the reminders the kit always carries */
   notices: string[];
+  /** things to know before signing that do not stop the launch (for example a coin that will show only a name and a ticker) */
+  warnings?: string[];
 }
 
 export const NOTICES = [
@@ -78,19 +82,27 @@ const REVERTS: { name: string; words: string }[] = [
     words: "The launch parameters were refused: check the name (1 to 32 bytes), the ticker and the taxes.",
   },
   {
+    name: "Slippage",
+    words:
+      "The price moved past your slippage limit, so the trade would not go through. Raise the slippage limit a little (slippageBps, or --slippage on the command line) or try again.",
+  },
+  {
     name: "Paused",
     words: "DingIt is paused right now (a guardian pause ends on its own within 72 hours). Try again later.",
   },
 ];
 
-/** Turns a node's revert text into plain words when it names a known contract error; otherwise the text as it came */
+const UNKNOWN_REVERT =
+  "The transaction would fail on chain, for a reason DingIt does not recognise. Nothing was sent. Check the amounts and the address, then try again.";
+
+/** Turns a node's revert text into plain words: a known contract error by name or selector, otherwise one general sentence (never the node's raw text, calldata or library lines) */
 export function plainRevert(text: string): string {
   const low = text.toLowerCase();
   for (const r of REVERTS) {
     const selector = toFunctionSelector(`function ${r.name}()`).slice(2).toLowerCase();
     if (low.includes(r.name.toLowerCase()) || low.includes(selector)) return r.words;
   }
-  return text;
+  return UNKNOWN_REVERT;
 }
 
 async function simulate(
@@ -128,18 +140,36 @@ export interface LaunchInput {
   symbol: string;
   /** one line shown on the coin card (140 characters at most) */
   description?: string;
-  /** native BNB the creator buys at launch, as a decimal; "0" for none */
+  /** the pair the coin trades against: "BNB" (the default), a symbol from the chain's list (USDT, USD1, BTCB, ETH on mainnet) or a pair token's address; it must be enabled in the factory */
+  pair?: string;
+  /** what the creator buys at launch, as a decimal in the pair's units (BNB, or the pair token); "0" for none */
   firstBuy?: string;
   /** creator tax in basis points on buys and sells (0 to 1000) */
   buyTaxBps?: number;
   sellTaxBps?: number;
   /** a 32-byte hex salt; change it to launch a second coin with the same name and ticker (the factory refuses a repeat with SaltTaken) */
   salt?: Hex;
+  /** a longer story for the coin page (4,000 characters at most) */
+  story?: string;
+  /** the cover: an https address, or (the command line only) a path to a png, jpg, gif or webp file of 2 MB at most */
+  image?: string;
   /** the wallet that will sign; used for the simulation */
   from?: Address;
 }
 
-export async function prepareLaunch(ctx: Ctx, i: LaunchInput): Promise<Prepared> {
+export interface LaunchOptions {
+  /** upload the image and description first (the default); false only prepares, and the hash then covers no cover image */
+  upload?: boolean;
+  /** read a local file path as the image: true for the command line, never for the MCP server */
+  allowFile?: boolean;
+  fetch?: Fetch;
+}
+
+/** R25: the one line printed when a coin has no image or no description */
+export const NO_META_WARNING =
+  "This coin will show only a name and a ticker. Add `image` and `description` to give it a cover and a story.";
+
+export async function prepareLaunch(ctx: Ctx, i: LaunchInput, o: LaunchOptions = {}): Promise<Prepared> {
   const { chain } = ctx;
   if (!chain.factory || !chain.wbnb)
     throw new KitError(
@@ -156,21 +186,56 @@ export async function prepareLaunch(ctx: Ctx, i: LaunchInput): Promise<Prepared>
   if (i.salt !== undefined && !/^0x[0-9a-fA-F]{64}$/.test(i.salt))
     throw new KitError("bad-salt", "salt is 32 bytes of hex (0x plus 64 hex characters).");
   const summary = (i.description ?? "").slice(0, 140);
-  const send = bnb(i.firstBuy ?? "0");
+  // the pair: BNB (the transaction's value buys) or a token (approve the factory, then the factory pulls the first buy)
+  const pairText = (i.pair ?? "BNB").trim();
+  const nativePair = /^w?bnb$/i.test(pairText);
+  const pair = nativePair ? null : await resolvePair(ctx, pairText);
+  const send = pair ? 0n : bnb(i.firstBuy ?? "0");
+  const pairSend = pair ? parseAmount(i.firstBuy ?? "0", pair.decimals) : 0n;
+  if (pair && pairSend > 0n && chain.mainnet)
+    throw new KitError(
+      "token-buy-uncapped",
+      'On mainnet a first buy in a token pair is not covered by the BNB spend caps, so the kit refuses it. Launch without a first buy (firstBuy "0") and buy afterwards, or launch the BNB pair.',
+    );
   const tax = (n: number | undefined): number => {
     const v = n ?? 0;
     if (!Number.isInteger(v) || v < 0 || v > 1000)
       throw new KitError("bad-tax", "A creator tax is 0 to 1000 basis points (0 to 10%).");
     return v;
   };
-  const meta = metaOf(name, summary);
+  const story = (i.story ?? "").slice(0, 4000);
+  const image = (i.image ?? "").trim();
+  const warnings: string[] = [];
+  if (image === "" || summary === "") warnings.push(NO_META_WARNING);
+  // R25: the image and description are uploaded by default and the hash of what was stored goes into the create call; a launch with neither only
+  // carries the hash of a bare body (valid, and the site shows the name and ticker)
+  const upload = o.upload !== false && (image !== "" || summary !== "" || story !== "");
+  if (upload && !chain.api)
+    throw new KitError(
+      "no-api",
+      "There is no DingIt api known for this chain to upload the image and description to. Pass the api address (--api, or api in the options), or launch without an image and description.",
+    );
+  const cover =
+    upload && image !== ""
+      ? await uploadImage(
+          chain.api as string,
+          await loadImage(image, { allowFile: o.allowFile === true, fetch: o.fetch }),
+          o.fetch,
+        )
+      : undefined;
+  const meta = metaOf(name, summary, story, cover);
   const metaHash = metaHashOf(meta);
+  if (upload) await uploadMeta(chain.api as string, meta, o.fetch);
+  else if (image !== "" || summary !== "" || story !== "")
+    warnings.push(
+      "The image and description were not uploaded, so this coin will show only a name and a ticker.",
+    );
   const params = {
     name,
     symbol,
     category: 0,
     mode: 3, // the creator path (apps/web CREATOR_PATH_MODE)
-    quote: chain.wbnb,
+    quote: pair?.address ?? chain.wbnb,
     periodAmount: 0n,
     periodSeconds: 0n,
     periodCount: 0,
@@ -182,7 +247,7 @@ export async function prepareLaunch(ctx: Ctx, i: LaunchInput): Promise<Prepared>
     creatorSplit: { toSelfBps: 0, toHoldersBps: 0, toVaultBps: 0 },
     terms: { buyTaxBps: tax(i.buyTaxBps), sellTaxBps: tax(i.sellTaxBps), toHolders: false },
     lockSeconds: 0,
-    firstBuyQuote: 0n, // the BNB pair buys with the transaction's value
+    firstBuyQuote: pairSend, // the BNB pair buys with the transaction's value instead
     salt: i.salt ?? zeroHash,
     symbolProofs: [] as readonly never[],
     graduationAmount: 0n,
@@ -193,14 +258,47 @@ export async function prepareLaunch(ctx: Ctx, i: LaunchInput): Promise<Prepared>
     data: encodeFunctionData({ abi: factoryAbi, functionName: "createCampaign", args: [params] }),
     value: send,
   };
+  const approve: Step | null =
+    pair && pairSend > 0n
+      ? {
+          label: `Approve the factory to take the first buy (${pair.symbol})`,
+          to: pair.address,
+          data: encodeFunctionData({
+            abi: tokenAbi,
+            functionName: "approve",
+            args: [chain.factory, pairSend],
+          }),
+          value: 0n,
+        }
+      : null;
+  const allowance =
+    approve && i.from
+      ? ((await ctx.client.readContract({
+          address: pair?.address as Address,
+          abi: tokenAbi,
+          functionName: "allowance",
+          args: [i.from, chain.factory],
+        })) as bigint)
+      : 0n;
+  const needsApproval = approve !== null && allowance < pairSend;
+  const buyText = pair
+    ? pairSend > 0n
+      ? ` with a first buy of ${formatUnits(pairSend, pair.decimals)} ${pair.symbol}`
+      : ""
+    : send > 0n
+      ? ` with a first buy of ${formatEther(send)} BNB`
+      : "";
   return {
     chainId: chain.id,
-    steps: [step],
-    summary: `Launch one creator coin on ${chain.name}${send > 0n ? ` with a first buy of ${formatEther(send)} BNB` : ""}. The metadata hash is ${metaHash}; uploading the metadata and image is optional and only improves how the coin looks.${symbol !== i.symbol ? " The ticker was turned into upper case." : ""}`,
+    steps: needsApproval && approve ? [approve, step] : [step],
+    summary: `Launch one creator coin on ${chain.name}, paired with ${pair ? pair.symbol : "BNB"}${buyText}.${needsApproval ? " Sign the approval first." : ""} The metadata hash is ${metaHash}; ${upload ? `the description${cover ? " and image are" : " is"} uploaded and bound to it` : "nothing was uploaded for it, so the coin will show only a name and a ticker"}.${symbol !== i.symbol ? " The ticker was turned into upper case." : ""}`,
     spend: send,
-    simulation: await simulate(ctx, i.from, step),
+    simulation: needsApproval
+      ? { ok: true, skipped: "the launch is simulated once the approval is on chain" }
+      : await simulate(ctx, i.from, step),
     untrusted: { name, symbol, note: UNTRUSTED },
     notices: NOTICES,
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
@@ -222,6 +320,62 @@ export async function nativeBuyFn(ctx: Ctx, curve: Address): Promise<"buyWithEth
     // no code to read (a bare RPC): use the chain's flag
   }
   return ctx.chain.ethNames ? "buyWithEth" : "buyWithBnb";
+}
+
+export interface Pair {
+  address: Address;
+  symbol: string;
+  decimals: number;
+  /** the symbol is from the kit's own list (trusted); an address typed by the caller is shown short */
+  known: boolean;
+}
+
+const shortAddr = (a: string): string => `${a.slice(0, 6)}\u2026${a.slice(-4)}`;
+
+/** A pair named by symbol or address, checked on chain: it must be enabled in the factory, and a symbol must match the token's own */
+export async function resolvePair(ctx: Ctx, text: string): Promise<Pair> {
+  const { chain, client } = ctx;
+  const list = chain.pairs ?? {};
+  const bySymbol = Object.keys(list).find((k) => k.toLowerCase() === text.toLowerCase());
+  const address = (bySymbol ? list[bySymbol] : isAddress(text) ? text : undefined) as Address | undefined;
+  if (!address)
+    throw new KitError(
+      "unknown-pair",
+      `"${text}" is not a pair on ${chain.name}. Use BNB${Object.keys(list).length > 0 ? `, ${Object.keys(list).join(", ")}` : ""}, or the address of a pair token the factory has enabled.`,
+    );
+  const cfg = (await client.readContract({
+    address: chain.factory as Address,
+    abi: factoryAbi,
+    functionName: "quoteConfig",
+    args: [address],
+  })) as readonly [boolean, bigint, bigint];
+  if (!cfg[0])
+    throw new KitError(
+      "pair-not-enabled",
+      `That pair token (${shortAddr(address)}) is not enabled on DingIt on ${chain.name}.`,
+    );
+  let onChainSymbol: string;
+  let decimals: number;
+  try {
+    onChainSymbol = (await client.readContract({ address, abi: tokenAbi, functionName: "symbol" })) as string;
+    decimals = Number(await client.readContract({ address, abi: tokenAbi, functionName: "decimals" }));
+  } catch {
+    throw new KitError("pair-not-a-token", `${shortAddr(address)} is not a token on this chain.`);
+  }
+  if (bySymbol && onChainSymbol.toUpperCase() !== bySymbol.toUpperCase())
+    throw new KitError(
+      "pair-mismatch",
+      `The token at ${shortAddr(address)} does not report the symbol ${bySymbol}. Refusing: check the network and the address.`,
+    );
+  return { address, symbol: bySymbol ?? shortAddr(address), decimals, known: bySymbol !== undefined };
+}
+
+function parseAmount(text: string, decimals: number): bigint {
+  const m = /^(\d+)(?:\.(\d*))?$/.exec(text.trim());
+  const frac = m?.[2] ?? "";
+  if (!m || frac.length > decimals)
+    throw new KitError("bad-amount", `"${text}" is not an amount with at most ${String(decimals)} decimals.`);
+  return BigInt(m[1] ?? "0") * 10n ** BigInt(decimals) + BigInt(frac.padEnd(decimals, "0") || "0");
 }
 
 async function coinOf(ctx: Ctx, token: Address) {

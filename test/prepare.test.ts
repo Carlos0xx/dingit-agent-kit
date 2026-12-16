@@ -6,18 +6,22 @@ import { curveAbi, factoryAbi, tokenAbi } from "../src/abi.ts";
 import { CHAINS, KitError } from "../src/chains.ts";
 import { metaHashOf, metaOf } from "../src/meta.ts";
 import { connect, plainRevert, prepareBuy, prepareLaunch, prepareSell } from "../src/prepare.ts";
-import { CURVE, ME, TOKEN, WBNB, fakeChain } from "./helpers.ts";
+import { CURVE, ME, TOKEN, WBNB, fakeApi, fakeChain } from "./helpers.ts";
 
 test("prepare_launch builds the factory call a creator-coin launch needs, with the meta hash, and simulates it", async () => {
   const f = fakeChain(97);
   const ctx = await connect(f.client);
-  const p = await prepareLaunch(ctx, {
-    name: "Ding Coin",
-    symbol: "DING",
-    description: "one line",
-    firstBuy: "0.05",
-    from: ME,
-  });
+  const p = await prepareLaunch(
+    ctx,
+    {
+      name: "Ding Coin",
+      symbol: "DING",
+      description: "one line",
+      firstBuy: "0.05",
+      from: ME,
+    },
+    { fetch: fakeApi().fetch },
+  );
   a.equal(p.chainId, 97);
   a.equal(p.steps.length, 1);
   const s = p.steps[0]!;
@@ -34,7 +38,7 @@ test("prepare_launch builds the factory call a creator-coin launch needs, with t
   a.equal(args.metaHash, metaHashOf(metaOf("Ding Coin", "one line")));
   a.equal(args.firstBuyQuote, 0n, "the BNB pair buys with the transaction value");
   a.deepEqual(p.simulation, { ok: true, gas: 21000n });
-  a.match(p.summary, /upload.*optional/i);
+  a.match(p.summary, /description is uploaded and bound/);
   a.doesNotMatch(p.summary, /Ding Coin/, "coin text never sits in the summary");
   a.equal(p.untrusted?.name, "Ding Coin");
 });
@@ -74,7 +78,12 @@ test("prepare_buy reports a failed simulation instead of hiding it", async () =>
   const f = fakeChain(97, { gasFails: true });
   const p = await prepareBuy(await connect(f.client), { token: TOKEN, amount: "0.1", from: ME });
   a.equal(p.simulation.ok, false);
-  a.match(p.simulation.error ?? "", /FakeRevert/);
+  a.match(p.simulation.error ?? "", /would fail on chain/);
+  a.doesNotMatch(
+    p.simulation.error ?? "",
+    /FakeRevert|viem|0x/,
+    "the node's own text never reaches the person",
+  );
 });
 
 test("prepare_sell asks for the approval first when the allowance is short, then the sell with a minimum out", async () => {
@@ -160,7 +169,12 @@ test("QA P3s: a non-coin address, a repeat launch, a lowercase ticker and an ove
     plainRevert(`reverted with the following signature: ${toFunctionSelector("function SaltTaken()")}`),
     /already launched/,
   );
-  a.equal(plainRevert("something else"), "something else");
+  a.match(plainRevert("something else"), /would fail on chain.*Nothing was sent/);
+  // the library's long text (calldata, version line) never comes through, and Slippage() has its own words
+  const raw = `The contract function "buy" reverted with the following signature: ${toFunctionSelector("function Slippage()")}\n\nUnable to decode signature.\n\nRaw Call Arguments:\n  data: 0x7dd37f70aa\n\nVersion: viem@2.57.2`;
+  a.match(plainRevert(raw), /slippage limit/);
+  a.doesNotMatch(plainRevert(raw), /viem|0x|Raw Call/);
+  a.doesNotMatch(plainRevert("a node said ... Version: viem@2.57.2 data: 0xdeadbeef"), /viem|0xdeadbeef/);
   const f = fakeChain(97, { gasFails: true, gasError: "execution reverted: SaltTaken()" });
   const dup = await prepareLaunch(await connect(f.client), { name: "Dup", symbol: "DUP", from: ME });
   a.equal(dup.simulation.ok, false);
@@ -209,4 +223,98 @@ test("QA P3s: a non-coin address, a repeat launch, a lowercase ticker and an ove
     from: ME,
   });
   a.ok(fits.steps.length >= 1);
+});
+
+test("token pairs: a launch on USDT, USD1, BTCB or ETH approves the factory, then launches with the first buy in the pair's units", async () => {
+  const main = { mainnet: true, factory: CHAINS[97]!.factory };
+  // on mainnet the list is USDT, USD1, BTCB and ETH, by symbol, each verified on chain; a first buy in a token pair is refused there (the BNB caps cannot measure it)
+  a.deepEqual(Object.keys(CHAINS[56]!.pairs ?? {}), ["USDT", "USD1", "BTCB", "ETH"]);
+  const f = fakeChain(56, { pair: { symbol: "USDT" } });
+  const ctx = await connect(f.client, main);
+  const none = await prepareLaunch(ctx, { name: "Pair", symbol: "PAIR", pair: "usdt", from: ME });
+  const nargs = (
+    decodeFunctionData({ abi: factoryAbi, data: none.steps[0]!.data }).args as readonly [
+      Record<string, unknown>,
+    ]
+  )[0];
+  a.equal(String(nargs.quote).toLowerCase(), CHAINS[56]!.pairs!.USDT!.toLowerCase());
+  a.equal(nargs.firstBuyQuote, 0n);
+  a.equal(none.steps.length, 1);
+  a.equal(none.spend, 0n);
+  a.match(none.summary, /paired with USDT/);
+  await a.rejects(
+    prepareLaunch(ctx, { name: "Pair", symbol: "PAIR", pair: "USDT", firstBuy: "5", from: ME }),
+    (e: unknown) => e instanceof KitError && e.code === "token-buy-uncapped",
+  );
+  // on the testnet or a fork a first buy works: the approval first (allowance short), then the launch with firstBuyQuote and no BNB value
+  const t = await connect(fakeChain(97, { pair: { symbol: "USDTM", decimals: 6 } }).client);
+  const p = await prepareLaunch(t, {
+    name: "Pair",
+    symbol: "PAIR",
+    pair: "USDTM",
+    firstBuy: "12.5",
+    from: ME,
+  });
+  a.equal(p.steps.length, 2);
+  const approve = decodeFunctionData({ abi: tokenAbi, data: p.steps[0]!.data });
+  a.equal(approve.functionName, "approve");
+  a.equal((approve.args as readonly unknown[])[1], 12_500_000n);
+  const launch = decodeFunctionData({ abi: factoryAbi, data: p.steps[1]!.data });
+  const largs = (launch.args as readonly [Record<string, unknown>])[0];
+  a.equal(largs.firstBuyQuote, 12_500_000n);
+  a.equal(p.steps[1]!.value, 0n);
+  a.equal(p.simulation.skipped !== undefined, true, "the launch is simulated after the approval");
+  const ready = await connect(
+    fakeChain(97, { pair: { symbol: "USDTM", decimals: 6 }, allowance: 10n ** 12n }).client,
+  );
+  a.equal(
+    (await prepareLaunch(ready, { name: "Pair", symbol: "PAIR", pair: "USDTM", firstBuy: "12.5", from: ME }))
+      .steps.length,
+    1,
+  );
+  a.equal(
+    (
+      await prepareLaunch(ready, {
+        name: "Pair",
+        symbol: "PAIR",
+        pair: "0xD1364028086dcb91417027C557AE2176D8c8A84B",
+        firstBuy: "1",
+        from: ME,
+      })
+    ).steps.length,
+    1,
+  );
+});
+
+test("a pair must be on the list, enabled in the factory and report its own symbol; the amount follows the pair's decimals", async () => {
+  const t = async (o: Parameters<typeof fakeChain>[1]) => connect(fakeChain(97, o).client);
+  await a.rejects(
+    prepareLaunch(await t({}), { name: "x", symbol: "OK", pair: "DOGE" }),
+    (e: unknown) => e instanceof KitError && e.code === "unknown-pair",
+  );
+  await a.rejects(
+    prepareLaunch(await t({ pair: { enabled: false } }), { name: "x", symbol: "OK", pair: "USDTM" }),
+    (e: unknown) => e instanceof KitError && e.code === "pair-not-enabled",
+  );
+  await a.rejects(
+    prepareLaunch(await t({ pair: { symbol: "SCAM" } }), { name: "x", symbol: "OK", pair: "USDTM" }),
+    (e: unknown) => e instanceof KitError && e.code === "pair-mismatch",
+  );
+  await a.rejects(
+    prepareLaunch(await t({ pair: { symbol: "USDTM", decimals: 6 } }), {
+      name: "x",
+      symbol: "OK",
+      pair: "USDTM",
+      firstBuy: "1.1234567",
+    }),
+    (e: unknown) => e instanceof KitError && e.code === "bad-amount",
+  );
+  // BNB stays the default and still sends the first buy as the transaction's value
+  const bnbLaunch = await prepareLaunch(await t({}), {
+    name: "x",
+    symbol: "OK",
+    pair: "BNB",
+    firstBuy: "0.01",
+  });
+  a.equal(bnbLaunch.steps[0]!.value, 10_000_000_000_000_000n);
 });
